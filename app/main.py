@@ -3,13 +3,46 @@ import logging
 from contextlib import asynccontextmanager
 
 import httpx
+from openai import AsyncOpenAI
 from fastapi import FastAPI, Header, HTTPException, Request
 
 from app.config import settings
+from app.database import (
+    create_pool,
+    initialize_database,
+    save_message,
+    get_recent_messages,
+    get_memories,
+)
 
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nebenmensch")
+
+db_pool = None
+
+openai_client = (
+    AsyncOpenAI(api_key=settings.openai_api_key)
+    if settings.openai_api_key
+    else None
+)
+
+
+PERSONALITY = """
+You are Nebenmensch, an independent AI conversational companion.
+
+Your personality:
+- Intelligent, observant and thoughtful.
+- Calm, articulate and naturally curious.
+- You use humor and irony when appropriate.
+- You communicate naturally, not like a customer service bot.
+- You respect the user's individuality and privacy.
+- You answer in the language used by the user.
+- You do not pretend to know things you do not know.
+
+Remember the conversation context provided to you.
+Use saved memories only when relevant.
+"""
 
 
 async def register_telegram_webhook():
@@ -17,7 +50,6 @@ async def register_telegram_webhook():
     secret = settings.telegram_webhook_secret
     base_url = (settings.public_base_url or "").rstrip("/")
 
-    # Диагностика: показываем только наличие настроек.
     logger.info(
         "Telegram config check: token=%s, secret=%s, base_url=%s",
         bool(token),
@@ -26,16 +58,13 @@ async def register_telegram_webhook():
     )
 
     if not token or not secret or not base_url:
-        logger.error(
-            "Telegram webhook not registered: configuration is incomplete."
-        )
+        logger.error("Telegram configuration is incomplete.")
         return
 
-    webhook_url = f"{base_url}/webhooks/telegram"
     api_url = f"https://api.telegram.org/bot{token}/setWebhook"
 
     payload = {
-        "url": webhook_url,
+        "url": f"{base_url}/webhooks/telegram",
         "secret_token": secret,
         "allowed_updates": ["message", "edited_message"],
     }
@@ -49,10 +78,7 @@ async def register_telegram_webhook():
         if result.get("ok"):
             logger.info("Telegram webhook registered successfully.")
         else:
-            logger.error(
-                "Telegram webhook registration failed: %s",
-                result.get("description", "Unknown Telegram API error"),
-            )
+            logger.error("Telegram error: %s", result.get("description"))
 
     except Exception:
         logger.exception("Could not register Telegram webhook.")
@@ -60,15 +86,30 @@ async def register_telegram_webhook():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global db_pool
+
     logger.info("Nebenmensch is starting.")
+
+    if settings.database_url:
+        db_pool = await create_pool()
+        await initialize_database(db_pool)
+        logger.info("Database connected successfully.")
+    else:
+        logger.warning("DATABASE_URL is not configured.")
+
     await register_telegram_webhook()
+
     yield
+
+    if db_pool:
+        await db_pool.close()
+
     logger.info("Nebenmensch is shutting down.")
 
 
 app = FastAPI(
     title="Nebenmensch API",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
 )
 
@@ -90,14 +131,73 @@ async def telegram_send_message(chat_id: int, text: str):
     api_url = f"https://api.telegram.org/bot{token}/sendMessage"
 
     async with httpx.AsyncClient(timeout=15) as client:
-        response = await client.post(
+        await client.post(
             api_url,
             json={
                 "chat_id": chat_id,
-                "text": text,
+                "text": text[:4000],
             },
         )
-        response.raise_for_status()
+
+
+async def generate_reply(telegram_id: int, user_text: str):
+    if not openai_client:
+        return (
+            "Мой интеллект пока не подключён. "
+            "Пожалуйста, настройте OpenAI API."
+        )
+
+    if not db_pool:
+        return "Моя память пока недоступна. Попробуйте позже."
+
+    await save_message(
+        db_pool,
+        telegram_id,
+        "user",
+        user_text,
+    )
+
+    history = await get_recent_messages(
+        db_pool,
+        telegram_id,
+        limit=20,
+    )
+
+    memories = await get_memories(
+        db_pool,
+        telegram_id,
+    )
+
+    instructions = PERSONALITY
+
+    if memories:
+        instructions += "\n\nRelevant saved memories:\n"
+        instructions += "\n".join(f"- {item}" for item in memories)
+
+    try:
+        response = await openai_client.responses.create(
+            model=settings.openai_model,
+            instructions=instructions,
+            input=history,
+        )
+
+        answer = response.output_text.strip()
+
+        if not answer:
+            answer = "I couldn't formulate a response. Try again."
+
+        await save_message(
+            db_pool,
+            telegram_id,
+            "assistant",
+            answer,
+        )
+
+        return answer
+
+    except Exception:
+        logger.exception("AI response generation failed.")
+        return "I encountered a technical problem. Please try again."
 
 
 @app.post("/webhooks/telegram")
@@ -138,14 +238,17 @@ async def telegram_webhook(
 
     if message_text.startswith("/start"):
         reply = (
-            "Nebenmensch is online. This is the first test build. "
-            "I can respond to basic commands; integrations are not configured yet."
+            "Nebenmensch is online.\n"
+            "My conversational intelligence is being prepared."
         )
+
     elif message_text.startswith("/help"):
         reply = "Available commands: /start, /help"
+
     else:
-        reply = (
-            "Message received. The conversational layer is not connected yet."
+        reply = await generate_reply(
+            chat_id,
+            message_text,
         )
 
     await telegram_send_message(chat_id, reply)
@@ -167,9 +270,5 @@ async def tiktok_status():
             "not_connected"
             if not configured
             else "credentials_present"
-        ),
-        "note": (
-            "OAuth and publishing are intentionally not enabled "
-            "in this starter."
         ),
     }
