@@ -1,4 +1,4 @@
-    app/main.py.
+import hmac
 from fastapi import FastAPI, Header, HTTPException, Request
 import httpx
 from app.config import settings
@@ -35,14 +35,18 @@ async def telegram_webhook(
     if not message:
         return {"ok": True}
 
-    chat_id = (message.get("chat") or {}).get("id")
+    chat = message.get("chat") or {}
+    chat_id = chat.get("id")
     text = (message.get("text") or "").strip()
+
     if not chat_id or not text:
         return {"ok": True}
 
     if text.startswith("/start"):
-        reply = ("Nebenmensch is online. This is the first test build. "
-                 "I can respond to basic commands; integrations are not configured yet.")
+        reply = (
+            "Nebenmensch is online. This is the first test build. "
+            "I can respond to basic commands; integrations are not configured yet."
+        )
     elif text.startswith("/help"):
         reply = "Available commands: /start, /help"
     else:
@@ -58,5 +62,5 @@ async def tiktok_status():
         "provider": "tiktok",
         "credentials_configured": configured,
         "status": "not_connected" if not configured else "credentials_present",
-        "note": "OAuth and publishing are not enabled in this starter.",
+        "note": "OAuth and publishing are intentionally not enabled in this starter.",
     }
